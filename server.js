@@ -56,6 +56,7 @@ const initDB = async () => {
         owner_name VARCHAR(200),
         subscription_end TIMESTAMP,
         is_active BOOLEAN DEFAULT true,
+        active_posts INTEGER DEFAULT 1,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `);
@@ -66,12 +67,18 @@ const initDB = async () => {
         plate_number VARCHAR(50),
         plate_normalized VARCHAR(50),
         brand VARCHAR(100),
+        service_time INTEGER,
         wait_time INTEGER,
         status VARCHAR(50),
         carwash_id INTEGER REFERENCES users(id),
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `);
+
+    // service_time хранит «собственное» время обслуживания автомобиля.
+    // Если база уже создана без этого поля, безопасно добавляем его миграцией.
+    await pool.query('ALTER TABLE cars ADD COLUMN IF NOT EXISTS service_time INTEGER');
+    await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS active_posts INTEGER DEFAULT 1');
     console.log('✅ База данных инициализирована');
   } catch (err) {
     console.error('❌ Ошибка инициализации:', err);
@@ -94,6 +101,62 @@ const isValidPlate = (plate) => {
   // Проверяем что остались только латинские буквы и цифры
   // Если были буквы вроде Д, Ж, Щ, Я и т.д. — они останутся кириллицей и не пройдут проверку
   return /^[A-Z0-9]+$/.test(normalized) && normalized.length >= 3;
+};
+
+
+const sanitizeActivePosts = (activePosts) => {
+  const posts = parseInt(activePosts, 10);
+  return Number.isInteger(posts) && posts > 0 ? posts : 1;
+};
+
+const getAndUpdateActivePosts = async (client, carwashId, activePostsFromRequest) => {
+  if (activePostsFromRequest !== undefined) {
+    const activePosts = sanitizeActivePosts(activePostsFromRequest);
+    await client.query('UPDATE users SET active_posts = $1 WHERE id = $2', [activePosts, carwashId]);
+    return activePosts;
+  }
+
+  const result = await client.query('SELECT COALESCE(active_posts, 1) AS active_posts FROM users WHERE id = $1', [carwashId]);
+  return sanitizeActivePosts(result.rows[0]?.active_posts);
+};
+
+const recalculateQueueWaitTimes = async (client, carwashId, activePosts) => {
+  const queueResult = await client.query(
+    `SELECT id, COALESCE(service_time, wait_time, 30) AS service_time
+     FROM cars
+     WHERE carwash_id = $1 AND status = 'В очереди'
+     ORDER BY created_at ASC, id ASC`,
+    [carwashId]
+  );
+
+  const postLoads = Array.from({ length: activePosts }, () => 0);
+  const recalculatedCars = [];
+
+  // Распределяем машины по «самому быстрому» посту:
+  // каждая новая машина встает в ту очередь, где суммарная загрузка минимальна.
+  for (const car of queueResult.rows) {
+    let bestPostIndex = 0;
+    for (let i = 1; i < postLoads.length; i += 1) {
+      if (postLoads[i] < postLoads[bestPostIndex]) bestPostIndex = i;
+    }
+
+    const queueWaitBefore = postLoads[bestPostIndex];
+    const totalWaitTime = queueWaitBefore + (parseInt(car.service_time, 10) || 30);
+
+    postLoads[bestPostIndex] += parseInt(car.service_time, 10) || 30;
+
+    recalculatedCars.push({
+      id: car.id,
+      queue_wait_before: queueWaitBefore,
+      wait_time: totalWaitTime,
+    });
+  }
+
+  for (const car of recalculatedCars) {
+    await client.query('UPDATE cars SET wait_time = $1 WHERE id = $2', [car.wait_time, car.id]);
+  }
+
+  return recalculatedCars;
 };
 
 app.get('/health', (req, res) => {
@@ -155,82 +218,119 @@ app.get('/api/operator/cars', auth, async (req, res) => {
 
 // ===== ДОБАВИТЬ АВТО =====
 app.post('/api/operator/cars', auth, async (req, res) => {
-  const { plate_number, brand, wait_time } = req.body;
+  const { plate_number, brand, wait_time, active_posts } = req.body;
   const carwashId = req.user.carwashId;
-  
+
   if (!carwashId) {
     return res.status(400).json({ error: 'Нет привязки к автомойке' });
   }
-  
-  // ✅ Валидация номера
+
   if (!isValidPlate(plate_number)) {
-    return res.status(400).json({ 
-      error: 'Неверный формат номера. Допустимы только цифры и буквы: А, В, Е, К, М, Н, О, Р, С, Т, У, Х (и латинские аналоги)' 
+    return res.status(400).json({
+      error: 'Неверный формат номера. Допустимы только цифры и буквы: А, В, Е, К, М, Н, О, Р, С, Т, У, Х (и латинские аналоги)'
     });
   }
-  
+
   const normalized = normalizePlate(plate_number);
-  const waitTimeNum = parseInt(wait_time) || 30;  // Сначала объявляем!
+  const serviceTimeNum = parseInt(wait_time, 10) || 30;
   const createdAt = new Date();
-  const expiresAt = new Date(createdAt.getTime() + waitTimeNum * 60000);  // Потом используем
-  
+  const client = await pool.connect();
+
   try {
-    const result = await pool.query(
-      `INSERT INTO cars (plate_number, plate_normalized, brand, wait_time, status, carwash_id, created_at)
-       VALUES ($1, $2, $3, $4, 'В очереди', $5, $6)
-       RETURNING id, plate_number, status, wait_time, created_at`,
-      [plate_number.toUpperCase(), normalized, brand.toUpperCase(), waitTimeNum, carwashId, createdAt]
+    await client.query('BEGIN');
+
+    const activePosts = await getAndUpdateActivePosts(client, carwashId, active_posts);
+
+    const insertResult = await client.query(
+      `INSERT INTO cars (plate_number, plate_normalized, brand, service_time, wait_time, status, carwash_id, created_at)
+       VALUES ($1, $2, $3, $4, $5, 'В очереди', $6, $7)
+       RETURNING id, plate_number, status, wait_time, service_time, created_at`,
+      [
+        plate_number.toUpperCase(),
+        normalized,
+        brand.toUpperCase(),
+        serviceTimeNum,
+        serviceTimeNum,
+        carwashId,
+        createdAt,
+      ]
     );
-    
-    // ✅ Возвращаем данные + время истечения (чтобы таймер работал точно)
+
+    const recalculatedCars = await recalculateQueueWaitTimes(client, carwashId, activePosts);
+    const insertedCar = insertResult.rows[0];
+    const insertedRecalculated = recalculatedCars.find((car) => car.id === insertedCar.id);
+    const totalWaitTime = insertedRecalculated?.wait_time ?? serviceTimeNum;
+    const queueWaitBefore = insertedRecalculated?.queue_wait_before ?? 0;
+    const expiresAt = new Date(Date.now() + totalWaitTime * 60000);
+
+    await client.query('COMMIT');
+
     res.json({
-      ...result.rows[0],
+      ...insertedCar,
+      wait_time: totalWaitTime,
+      queue_wait_before: queueWaitBefore,
+      active_posts: activePosts,
       expires_at: expiresAt.toISOString()
     });
   } catch (err) {
+    await client.query('ROLLBACK');
     console.error('Add car error:', err);
     res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
   }
 });
 
 // ===== ОБНОВИТЬ СТАТУС =====
 app.put('/api/operator/cars/:id/status', auth, async (req, res) => {
   const carId = req.params.id;
-  const { status } = req.body;
+  const { status, active_posts } = req.body;
   const carwashId = req.user.carwashId;
 
   if (!status) return res.status(400).json({ error: 'Статус не указан' });
 
+  const client = await pool.connect();
   try {
-    // Если статус "Завершено" - удаляем запись полностью
+    await client.query('BEGIN');
+    const activePosts = await getAndUpdateActivePosts(client, carwashId, active_posts);
+
     if (status === 'Завершено') {
-      const result = await pool.query(
+      const result = await client.query(
         'DELETE FROM cars WHERE id = $1 AND carwash_id = $2 RETURNING id, plate_number',
         [carId, carwashId]
       );
-      
+
       if (result.rowCount === 0) {
+        await client.query('ROLLBACK');
         return res.status(404).json({ error: 'Авто не найдено' });
       }
-      
+
+      await recalculateQueueWaitTimes(client, carwashId, activePosts);
+      await client.query('COMMIT');
       console.log(`Авто ${result.rows[0].plate_number} завершено и удалено`);
-      return res.json({ id: carId, status: 'Завершено', deleted: true });
+      return res.json({ id: carId, status: 'Завершено', deleted: true, active_posts: activePosts });
     }
 
-    // Обычное обновление статуса
-    const result = await pool.query(
+    const result = await client.query(
       'UPDATE cars SET status = $1 WHERE id = $2 AND carwash_id = $3 RETURNING id',
       [status, carId, carwashId]
     );
-    
+
     if (result.rowCount === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Авто не найдено' });
     }
 
-    res.json({ id: carId, status });
+    await recalculateQueueWaitTimes(client, carwashId, activePosts);
+    await client.query('COMMIT');
+
+    res.json({ id: carId, status, active_posts: activePosts });
   } catch (err) {
+    await client.query('ROLLBACK');
     console.error('Ошибка обновления:', err);
     res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
   }
 });
 
@@ -246,8 +346,8 @@ app.get('/api/public/car-status', async (req, res) => {
   
   try {
     const result = await pool.query(
-      `SELECT plate_number, status, wait_time, created_at,
-              created_at + (wait_time || ' minutes')::interval as expires_at
+      `SELECT plate_number, status, wait_time, service_time, created_at,
+              NOW() + (wait_time || ' minutes')::interval as expires_at
        FROM cars 
        WHERE plate_normalized = $1 
        ORDER BY created_at DESC 
@@ -269,28 +369,40 @@ app.get('/api/public/car-status', async (req, res) => {
 app.delete('/api/operator/cars/:id', auth, async (req, res) => {
   const carId = req.params.id;
   const carwashId = req.user.carwashId;
+  const { active_posts } = req.body || {};
 
+  const client = await pool.connect();
   try {
-    const result = await pool.query(
+    await client.query('BEGIN');
+    const activePosts = await getAndUpdateActivePosts(client, carwashId, active_posts);
+
+    const result = await client.query(
       'DELETE FROM cars WHERE id = $1 AND carwash_id = $2 RETURNING id',
       [carId, carwashId]
     );
-    
+
     if (result.rowCount === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Авто не найдено' });
     }
 
-    res.json({ message: 'Авто удалено', id: carId });
+    await recalculateQueueWaitTimes(client, carwashId, activePosts);
+    await client.query('COMMIT');
+
+    res.json({ message: 'Авто удалено', id: carId, active_posts: activePosts });
   } catch (err) {
+    await client.query('ROLLBACK');
     console.error('Ошибка удаления:', err);
     res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
   }
 });
 
 // ===== РЕДАКТИРОВАТЬ АВТО =====
 app.put('/api/operator/cars/:id', auth, async (req, res) => {
   const carId = req.params.id;
-  const { plate_number, brand, wait_time } = req.body;
+  const { plate_number, brand, wait_time, active_posts } = req.body;
   const carwashId = req.user.carwashId;
 
   if (!plate_number || !brand) {
@@ -305,28 +417,44 @@ app.put('/api/operator/cars/:id', auth, async (req, res) => {
   }
 
   const normalized = normalizePlate(plate_number);
-  const waitTimeNum = parseInt(wait_time) || 30;
+  const serviceTimeNum = parseInt(wait_time, 10) || 30;
+  const client = await pool.connect();
 
   try {
-    const result = await pool.query(
+    await client.query('BEGIN');
+    const activePosts = await getAndUpdateActivePosts(client, carwashId, active_posts);
+
+    const result = await client.query(
       `UPDATE cars 
        SET plate_number = $1, 
            plate_normalized = $2, 
            brand = $3, 
-           wait_time = $4 
+           service_time = $4
        WHERE id = $5 AND carwash_id = $6 
-       RETURNING id, plate_number, brand, wait_time, status`,
-      [plate_number.toUpperCase(), normalized, brand.toUpperCase(), waitTimeNum, carId, carwashId]
+       RETURNING id, plate_number, brand, wait_time, service_time, status`,
+      [plate_number.toUpperCase(), normalized, brand.toUpperCase(), serviceTimeNum, carId, carwashId]
     );
-    
+
     if (result.rowCount === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Авто не найдено' });
     }
 
-    res.json(result.rows[0]);
+    await recalculateQueueWaitTimes(client, carwashId, activePosts);
+
+    const updatedResult = await client.query(
+      'SELECT id, plate_number, brand, wait_time, service_time, status FROM cars WHERE id = $1 AND carwash_id = $2',
+      [carId, carwashId]
+    );
+
+    await client.query('COMMIT');
+    res.json({ ...updatedResult.rows[0], active_posts: activePosts });
   } catch (err) {
+    await client.query('ROLLBACK');
     console.error('Ошибка обновления:', err);
     res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
   }
 });
 
