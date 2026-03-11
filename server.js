@@ -66,12 +66,17 @@ const initDB = async () => {
         plate_number VARCHAR(50),
         plate_normalized VARCHAR(50),
         brand VARCHAR(100),
+        service_time INTEGER,
         wait_time INTEGER,
         status VARCHAR(50),
         carwash_id INTEGER REFERENCES users(id),
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `);
+
+    // service_time хранит «собственное» время обслуживания автомобиля.
+    // Если база уже создана без этого поля, безопасно добавляем его миграцией.
+    await pool.query('ALTER TABLE cars ADD COLUMN IF NOT EXISTS service_time INTEGER');
     console.log('✅ База данных инициализирована');
   } catch (err) {
     console.error('❌ Ошибка инициализации:', err);
@@ -170,21 +175,47 @@ app.post('/api/operator/cars', auth, async (req, res) => {
   }
   
   const normalized = normalizePlate(plate_number);
-  const waitTimeNum = parseInt(wait_time) || 30;  // Сначала объявляем!
+  const serviceTimeNum = parseInt(wait_time) || 30;
+
+  // Логика очереди:
+  // 1) Суммируем ВРЕМЯ ОБСЛУЖИВАНИЯ всех машин, которые уже стоят в очереди.
+  // 2) Это и есть «ожидание до начала» для нового клиента.
+  // 3) «Общее время» для клиента = ожидание в очереди + его собственное время обслуживания.
+  // Пример: 5 + 3 перед ним, его 4 => ожидание 8, общее 12.
+  let queueWaitBefore = 0;
   const createdAt = new Date();
-  const expiresAt = new Date(createdAt.getTime() + waitTimeNum * 60000);  // Потом используем
   
   try {
+    const queueResult = await pool.query(
+      `SELECT COALESCE(SUM(COALESCE(service_time, wait_time)), 0) AS queue_wait_before
+       FROM cars
+       WHERE carwash_id = $1 AND status = 'В очереди'`,
+      [carwashId]
+    );
+
+    queueWaitBefore = parseInt(queueResult.rows[0].queue_wait_before, 10) || 0;
+    const totalWaitTime = queueWaitBefore + serviceTimeNum;
+    const expiresAt = new Date(createdAt.getTime() + totalWaitTime * 60000);
+
     const result = await pool.query(
-      `INSERT INTO cars (plate_number, plate_normalized, brand, wait_time, status, carwash_id, created_at)
-       VALUES ($1, $2, $3, $4, 'В очереди', $5, $6)
-       RETURNING id, plate_number, status, wait_time, created_at`,
-      [plate_number.toUpperCase(), normalized, brand.toUpperCase(), waitTimeNum, carwashId, createdAt]
+      `INSERT INTO cars (plate_number, plate_normalized, brand, service_time, wait_time, status, carwash_id, created_at)
+       VALUES ($1, $2, $3, $4, $5, 'В очереди', $6, $7)
+       RETURNING id, plate_number, status, wait_time, service_time, created_at`,
+      [
+        plate_number.toUpperCase(),
+        normalized,
+        brand.toUpperCase(),
+        serviceTimeNum,
+        totalWaitTime,
+        carwashId,
+        createdAt,
+      ]
     );
     
-    // ✅ Возвращаем данные + время истечения (чтобы таймер работал точно)
+    // ✅ Возвращаем как общее время, так и время ожидания ДО начала обслуживания.
     res.json({
       ...result.rows[0],
+      queue_wait_before: queueWaitBefore,
       expires_at: expiresAt.toISOString()
     });
   } catch (err) {
