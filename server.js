@@ -5,6 +5,7 @@ const jwt = require('jsonwebtoken');
 const { Pool } = require('pg');
 const cookieParser = require('cookie-parser');
 const path = require('path');
+const crypto = require('crypto');
 
 const app = express();
 const SECRET = process.env.JWT_SECRET || 'supersecret';
@@ -30,7 +31,7 @@ const pool = new Pool({
 
 // ===== CORS ДЛЯ REACT =====
 app.use(cors({
-  origin: process.env.FRONTEND_URL || 'https://car-status-frontend.onrender.com', 
+  origin: process.env.FRONTEND_URL || 'https://car-status-frontend.onrender.com',
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
@@ -50,12 +51,15 @@ const initDB = async () => {
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
         telegram_id BIGINT UNIQUE,
-        login VARCHAR(50) UNIQUE NOT NULL,
+        login VARCHAR(255) UNIQUE NOT NULL,
+        email VARCHAR(255) UNIQUE,
         password VARCHAR(100) NOT NULL,
         carwash_name VARCHAR(200),
         owner_name VARCHAR(200),
         subscription_end TIMESTAMP,
         is_active BOOLEAN DEFAULT true,
+        email_confirmed BOOLEAN DEFAULT false,
+        email_confirmation_token TEXT,
         active_posts INTEGER DEFAULT 1,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
@@ -78,7 +82,11 @@ const initDB = async () => {
     // service_time хранит «собственное» время обслуживания автомобиля.
     // Если база уже создана без этого поля, безопасно добавляем его миграцией.
     await pool.query('ALTER TABLE cars ADD COLUMN IF NOT EXISTS service_time INTEGER');
+    await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(255) UNIQUE');
+    await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS email_confirmed BOOLEAN DEFAULT false');
+    await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS email_confirmation_token TEXT');
     await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS active_posts INTEGER DEFAULT 1');
+    await pool.query("UPDATE users SET email = login WHERE email IS NULL AND login LIKE '%@%'");
     console.log('✅ База данных инициализирована');
   } catch (err) {
     console.error('❌ Ошибка инициализации:', err);
@@ -107,6 +115,54 @@ const isValidPlate = (plate) => {
 const sanitizeActivePosts = (activePosts) => {
   const posts = parseInt(activePosts, 10);
   return Number.isInteger(posts) && posts > 0 ? posts : 1;
+};
+
+
+const isSubscriptionActive = (user) => {
+  if (!user?.subscription_end) return false;
+  return new Date(user.subscription_end).getTime() > Date.now();
+};
+
+const getSubscriptionDaysLeft = (subscriptionEnd) => {
+  if (!subscriptionEnd) return 0;
+  const diff = new Date(subscriptionEnd).getTime() - Date.now();
+  return diff > 0 ? Math.ceil(diff / (24 * 60 * 60 * 1000)) : 0;
+};
+
+const buildAuthUser = (user) => {
+  const subscriptionDaysLeft = getSubscriptionDaysLeft(user.subscription_end);
+  const subscriptionActive = subscriptionDaysLeft > 0;
+
+  return {
+    id: user.id,
+    login: user.login,
+    email: user.email || user.login,
+    carwash_name: user.carwash_name,
+    subscription_end: user.subscription_end,
+    subscription_days_left: subscriptionDaysLeft,
+    subscription_active: subscriptionActive,
+    is_active: user.is_active,
+    active_posts: sanitizeActivePosts(user.active_posts),
+  };
+};
+
+const requireActiveSubscription = async (req, res, next) => {
+  try {
+    const result = await pool.query(
+      'SELECT subscription_end, is_active FROM users WHERE id = $1',
+      [req.user.carwashId]
+    );
+    const user = result.rows[0];
+
+    if (!user || !user.is_active || !isSubscriptionActive(user)) {
+      return res.status(403).json({ error: 'Подписка не активна' });
+    }
+
+    next();
+  } catch (err) {
+    console.error('Ошибка проверки подписки:', err);
+    res.status(500).json({ error: 'Ошибка сервера' });
+  }
 };
 
 const getAndUpdateActivePosts = async (client, carwashId, activePostsFromRequest) => {
@@ -165,30 +221,81 @@ app.get('/health', (req, res) => {
 
 // ===== РЕГИСТРАЦИЯ (для сайта) =====
 app.post('/register', async (req, res) => {
-  const { login, password } = req.body;
-  
+  const { email, carwash_name, password } = req.body;
+  const normalizedEmail = email?.toString().trim().toLowerCase();
+  const carwashName = carwash_name?.toString().trim();
+
+  if (!normalizedEmail || !carwashName || !password) {
+    return res.status(400).json({ error: 'Email, название мойки и пароль обязательны' });
+  }
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    return res.status(400).json({ error: 'Некорректный email' });
+  }
+
+  if (password.length < 6) {
+    return res.status(400).json({ error: 'Пароль должен быть не короче 6 символов' });
+  }
+
   try {
     const hash = await bcrypt.hash(password, 10);
+    const confirmationToken = crypto.randomBytes(32).toString('hex');
     const result = await pool.query(
-      'INSERT INTO users (login, password) VALUES ($1, $2) RETURNING id',
-      [login, hash]
+      `INSERT INTO users (login, email, password, carwash_name, is_active, email_confirmed, email_confirmation_token)
+       VALUES ($1, $1, $2, $3, false, false, $4)
+       RETURNING id, email, carwash_name`,
+      [normalizedEmail, hash, carwashName, confirmationToken]
     );
-    res.json({ message: 'Пользователь создан', id: result.rows[0].id });
+
+    res.status(201).json({
+      message: 'Аккаунт создан. Подтвердите email, чтобы завершить регистрацию.',
+      user: result.rows[0]
+    });
   } catch (err) {
     console.error('Ошибка регистрации:', err);
-    res.status(400).json({ error: 'Логин уже занят или ошибка базы' });
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'Пользователь с таким email уже существует' });
+    }
+    res.status(500).json({ error: 'Ошибка сервера' });
   }
 });
 
+app.get('/confirm-email', async (req, res) => {
+  const { token } = req.query;
+
+  if (!token) {
+    return res.status(400).json({ error: 'Токен подтверждения обязателен' });
+  }
+
+  try {
+    const result = await pool.query(
+      `UPDATE users
+       SET email_confirmed = true, email_confirmation_token = NULL
+       WHERE email_confirmation_token = $1
+       RETURNING id, email, carwash_name`,
+      [token]
+    );
+
+    if (result.rowCount === 0) {
+      return res.status(400).json({ error: 'Токен подтверждения недействителен' });
+    }
+
+    res.json({ message: 'Email подтвержден', user: result.rows[0] });
+  } catch (err) {
+    console.error('Ошибка подтверждения email:', err);
+    res.status(400).json({ error: 'Токен подтверждения недействителен или истек' });
+  }
+});
 
 // ===== MIDDLEWARE ПРОВЕРКИ ТОКЕНА (с cookie) =====
 const auth = (req, res, next) => {
-  const token = req.cookies.auth_token;
-  
+  const authHeader = req.headers.authorization || '';
+  const token = req.cookies.auth_token || (authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null);
+
   if (!token) {
     return res.status(401).json({ error: 'Не авторизован' });
   }
-  
+
   try {
     const decoded = jwt.verify(token, SECRET);
     req.user = decoded;
@@ -203,7 +310,7 @@ const auth = (req, res, next) => {
 // ===== ПОЛУЧИТЬ СПИСОК АВТО =====
 app.get('/api/operator/cars', auth, async (req, res) => {
   const carwashId = req.user.carwashId;
-  
+
   try {
     const result = await pool.query(
       'SELECT id, brand, plate_number, wait_time, status FROM cars WHERE carwash_id = $1 ORDER BY id DESC',
@@ -217,7 +324,7 @@ app.get('/api/operator/cars', auth, async (req, res) => {
 });
 
 // ===== ДОБАВИТЬ АВТО =====
-app.post('/api/operator/cars', auth, async (req, res) => {
+app.post('/api/operator/cars', auth, requireActiveSubscription, async (req, res) => {
   const { plate_number, brand, wait_time, active_posts } = req.body;
   const carwashId = req.user.carwashId;
 
@@ -282,7 +389,7 @@ app.post('/api/operator/cars', auth, async (req, res) => {
 });
 
 // ===== ОБНОВИТЬ СТАТУС =====
-app.put('/api/operator/cars/:id/status', auth, async (req, res) => {
+app.put('/api/operator/cars/:id/status', auth, requireActiveSubscription, async (req, res) => {
   const carId = req.params.id;
   const { status, active_posts } = req.body;
   const carwashId = req.user.carwashId;
@@ -338,27 +445,27 @@ app.put('/api/operator/cars/:id/status', auth, async (req, res) => {
 app.get('/api/public/car-status', async (req, res) => {
   const { plate } = req.query;
   if (!plate) return res.status(400).json({ error: 'Номер не указан' });
-  
+
   // Можно не валидировать при поиске, но если хочешь — раскомментируй:
   // if (!isValidPlate(plate)) return res.status(400).json({ error: 'Неверный формат номера' });
-  
+
   const normalized = normalizePlate(plate);
-  
+
   try {
     const result = await pool.query(
       `SELECT plate_number, status, wait_time, service_time, created_at,
               NOW() + (wait_time || ' minutes')::interval as expires_at
-       FROM cars 
-       WHERE plate_normalized = $1 
-       ORDER BY created_at DESC 
+       FROM cars
+       WHERE plate_normalized = $1
+       ORDER BY created_at DESC
        LIMIT 1`,
       [normalized]
     );
-    
+
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Не найдено' });
     }
-    
+
     res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -366,7 +473,7 @@ app.get('/api/public/car-status', async (req, res) => {
 });
 
 // ===== УДАЛИТЬ АВТО =====
-app.delete('/api/operator/cars/:id', auth, async (req, res) => {
+app.delete('/api/operator/cars/:id', auth, requireActiveSubscription, async (req, res) => {
   const carId = req.params.id;
   const carwashId = req.user.carwashId;
   const { active_posts } = req.body || {};
@@ -400,7 +507,7 @@ app.delete('/api/operator/cars/:id', auth, async (req, res) => {
 });
 
 // ===== РЕДАКТИРОВАТЬ АВТО =====
-app.put('/api/operator/cars/:id', auth, async (req, res) => {
+app.put('/api/operator/cars/:id', auth, requireActiveSubscription, async (req, res) => {
   const carId = req.params.id;
   const { plate_number, brand, wait_time, active_posts } = req.body;
   const carwashId = req.user.carwashId;
@@ -411,8 +518,8 @@ app.put('/api/operator/cars/:id', auth, async (req, res) => {
 
   // Валидация номера
   if (!isValidPlate(plate_number)) {
-    return res.status(400).json({ 
-      error: 'Неверный формат номера' 
+    return res.status(400).json({
+      error: 'Неверный формат номера'
     });
   }
 
@@ -425,12 +532,12 @@ app.put('/api/operator/cars/:id', auth, async (req, res) => {
     const activePosts = await getAndUpdateActivePosts(client, carwashId, active_posts);
 
     const result = await client.query(
-      `UPDATE cars 
-       SET plate_number = $1, 
-           plate_normalized = $2, 
-           brand = $3, 
+      `UPDATE cars
+       SET plate_number = $1,
+           plate_normalized = $2,
+           brand = $3,
            service_time = $4
-       WHERE id = $5 AND carwash_id = $6 
+       WHERE id = $5 AND carwash_id = $6
        RETURNING id, plate_number, brand, wait_time, service_time, status`,
       [plate_number.toUpperCase(), normalized, brand.toUpperCase(), serviceTimeNum, carId, carwashId]
     );
@@ -461,23 +568,27 @@ app.put('/api/operator/cars/:id', auth, async (req, res) => {
 
 // ===== ВХОД С COOKIE =====
 app.post('/login', async (req, res) => {
-  const { login, password, rememberMe = false } = req.body;
+  const { email, login, password, rememberMe = false } = req.body;
+  const identifier = (email || login)?.toString().trim().toLowerCase();
 
-  if (!login || !password) {
-    return res.status(400).json({ error: 'Логин и пароль обязательны' });
+  if (!identifier || !password) {
+    return res.status(400).json({ error: 'Email и пароль обязательны' });
   }
 
   try {
-    const result = await pool.query('SELECT * FROM users WHERE login = $1', [login]);
+    const result = await pool.query(
+      'SELECT * FROM users WHERE LOWER(COALESCE(email, login)) = $1 OR LOWER(login) = $1',
+      [identifier]
+    );
     const user = result.rows[0];
 
      if (!user) {
-      return res.status(400).json({ error: 'Неверный логин или пароль' });
+      return res.status(400).json({ error: 'Неверный email или пароль' });
     }
 
     // ✅ Проверка пароля: сначала как хеш (bcrypt), потом как plain text (для бота)
     let passwordValid = false;
-    
+
     if (user.password.startsWith('$2b$') || user.password.startsWith('$2a$')) {
       // Это bcrypt хеш
       passwordValid = await bcrypt.compare(password, user.password);
@@ -487,18 +598,23 @@ app.post('/login', async (req, res) => {
     }
 
     if (!passwordValid) {
-      return res.status(400).json({ error: 'Неверный логин или пароль' });
+      return res.status(400).json({ error: 'Неверный email или пароль' });
     }
 
-    // Проверка подписки
-    const now = new Date();
-    if (!user.subscription_end || new Date(user.subscription_end) < now) {
-      return res.status(403).json({ error: 'Подписка истекла' });
-    }
+    const responseUser = buildAuthUser(user);
 
     // Генерация токена
     const token = jwt.sign(
-      { userId: user.id, carwashId: user.id, login: user.login, carwash_name: user.carwash_name },
+      {
+        userId: user.id,
+        carwashId: user.id,
+        login: user.login,
+        email: user.email || user.login,
+        carwash_name: user.carwash_name,
+        subscription_end: user.subscription_end,
+        subscription_days_left: responseUser.subscription_days_left,
+        subscription_active: responseUser.subscription_active,
+      },
       SECRET,
       { expiresIn: rememberMe ? '7d' : '1h' }
     );
@@ -510,9 +626,10 @@ app.post('/login', async (req, res) => {
       maxAge: rememberMe ? 7 * 24 * 60 * 60 * 1000 : 60 * 60 * 1000
     });
 
-    res.json({ 
-      success: true, 
-      user: { id: user.id, login: user.login, carwash_name: user.carwash_name } 
+    res.json({
+      success: true,
+      token,
+      user: responseUser
     });
   } catch (err) {
     console.error('Ошибка входа:', err);
@@ -534,8 +651,8 @@ const isAdmin = (req, res, next) => {
 app.get('/api/admin/users', auth, isAdmin, async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT id, login, carwash_name, owner_name, subscription_end, is_active, created_at 
-       FROM users 
+      `SELECT id, login, email, carwash_name, owner_name, subscription_end, is_active, email_confirmed, active_posts, created_at
+       FROM users
        ORDER BY created_at DESC`
     );
     res.json(result.rows);
@@ -548,13 +665,13 @@ app.get('/api/admin/users', auth, isAdmin, async (req, res) => {
 // Удалить пользователя
 app.delete('/api/admin/users/:id', auth, isAdmin, async (req, res) => {
   const userId = req.params.id;
-  
+
   try {
     // Нельзя удалить самого себя
     if (parseInt(userId) === req.user.userId) {
       return res.status(400).json({ error: 'Нельзя удалить самого себя' });
     }
-    
+
     await pool.query('DELETE FROM users WHERE id = $1', [userId]);
     res.json({ message: 'Пользователь удален' });
   } catch (err) {
@@ -567,23 +684,23 @@ app.delete('/api/admin/users/:id', auth, isAdmin, async (req, res) => {
 app.post('/api/admin/users/:id/extend', auth, isAdmin, async (req, res) => {
   const userId = req.params.id;
   const { days } = req.body;
-  
+
   if (!days || days <= 0) {
     return res.status(400).json({ error: 'Укажите количество дней' });
   }
-  
+
   try {
     const endDate = new Date();
     endDate.setDate(endDate.getDate() + parseInt(days));
-    
+
     await pool.query(
       'UPDATE users SET subscription_end = $1, is_active = true WHERE id = $2',
       [endDate, userId]
     );
-    
-    res.json({ 
-      message: 'Подписка продлена', 
-      subscription_end: endDate 
+
+    res.json({
+      message: 'Подписка продлена',
+      subscription_end: endDate
     });
   } catch (err) {
     console.error('Ошибка продления:', err);
@@ -600,8 +717,20 @@ app.post('/logout', (req, res) => {
 });
 
 // ===== ПРОВЕРКА СЕССИИ =====
-app.get('/me', auth, (req, res) => {
-  res.json({ user: req.user });
+app.get('/me', auth, async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
+    const user = result.rows[0];
+
+    if (!user) {
+      return res.status(404).json({ error: 'Пользователь не найден' });
+    }
+
+    res.json({ user: buildAuthUser(user) });
+  } catch (err) {
+    console.error('Ошибка проверки сессии:', err);
+    res.status(500).json({ error: 'Ошибка сервера' });
+  }
 });
 
 // ===== 404 ОБРАБОТЧИК =====
