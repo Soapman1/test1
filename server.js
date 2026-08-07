@@ -59,7 +59,7 @@ const initDB = async () => {
         subscription_end TIMESTAMP,
         is_active BOOLEAN DEFAULT true,
         email_confirmed BOOLEAN DEFAULT false,
-        email_confirmation_token TEXT,
+        email_confirmation_token VARCHAR(255),
         active_posts INTEGER DEFAULT 1,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
@@ -84,7 +84,7 @@ const initDB = async () => {
     await pool.query('ALTER TABLE cars ADD COLUMN IF NOT EXISTS service_time INTEGER');
     await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(255) UNIQUE');
     await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS email_confirmed BOOLEAN DEFAULT false');
-    await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS email_confirmation_token TEXT');
+    await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS email_confirmation_token VARCHAR(255)');
     await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS active_posts INTEGER DEFAULT 1');
     await pool.query("UPDATE users SET email = login WHERE email IS NULL AND login LIKE '%@%'");
     console.log('✅ База данных инициализирована');
@@ -239,12 +239,17 @@ app.post('/register', async (req, res) => {
 
   try {
     const hash = await bcrypt.hash(password, 10);
-    const confirmationToken = crypto.randomBytes(32).toString('hex');
+    const confirmationToken = jwt.sign({ email: normalizedEmail }, SECRET, { expiresIn: '7d' });
     const result = await pool.query(
-      `INSERT INTO users (login, email, password, carwash_name, is_active, email_confirmed, email_confirmation_token)
-       VALUES ($1, $1, $2, $3, false, false, $4)
+      `INSERT INTO users (login, email, password, carwash_name, is_active, email_confirmed)
+       VALUES ($1, $1, $2, $3, false, false)
        RETURNING id, email, carwash_name`,
-      [normalizedEmail, hash, carwashName, confirmationToken]
+      [normalizedEmail, hash, carwashName]
+    );
+
+    await pool.query(
+      'UPDATE users SET email_confirmation_token = $1 WHERE id = $2',
+      [confirmationToken, result.rows[0].id]
     );
 
     res.status(201).json({
@@ -268,12 +273,13 @@ app.get('/confirm-email', async (req, res) => {
   }
 
   try {
+    const decoded = jwt.verify(token, SECRET);
     const result = await pool.query(
       `UPDATE users
        SET email_confirmed = true, email_confirmation_token = NULL
-       WHERE email_confirmation_token = $1
+       WHERE email = $1 AND email_confirmation_token = $2
        RETURNING id, email, carwash_name`,
-      [token]
+      [decoded.email, token]
     );
 
     if (result.rowCount === 0) {
